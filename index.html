@@ -6749,24 +6749,43 @@ function applyStaffMode(){
     })).filter(p => p.name);
   }
 
+  // SKU first; barcode second. Unidentified exact-name/category/price copies
+  // can join an unambiguous identified product, never two distinct SKUs.
+  function productFingerprint(p){return JSON.stringify([norm(p.name),norm(p.category),pNum(p.price_gbp).toFixed(2)]);}
+  function productRank(a,b){return Number(b.active!==false)-Number(a.active!==false) || Number(!!norm(b.sku))-Number(!!norm(a.sku)) || String(b.updated_at||'').localeCompare(String(a.updated_at||'')) || Number(!!norm(b.barcode))-Number(!!norm(a.barcode)) || String(a.id).localeCompare(String(b.id));}
+  function uniqueProducts(source){
+    const rows=[...new Map(source.filter(p=>p.name).map(p=>[String(p.id),p])).values()];
+    const barcodeSkus=new Map(), groups=new Map(), fingerprints=new Map(), missing=[];
+    for(const p of rows){const b=norm(p.barcode), k=norm(p.sku);if(b&&k){if(!barcodeSkus.has(b))barcodeSkus.set(b,new Set());barcodeSkus.get(b).add(k);}}
+    const add=(key,p)=>{if(!groups.has(key))groups.set(key,[]);groups.get(key).push(p);};
+    for(const p of rows){const k=norm(p.sku),b=norm(p.barcode);if(k)add('sku:'+k,p);else if(b){const sk=barcodeSkus.get(b);add(sk?.size===1?'sku:'+ [...sk][0]:'barcode:'+b,p);}else missing.push(p);}
+    for(const [key,ps] of groups)for(const p of ps){const f=productFingerprint(p);if(!fingerprints.has(f))fingerprints.set(f,new Set());fingerprints.get(f).add(key);}
+    for(const p of missing){const f=productFingerprint(p),ks=fingerprints.get(f);add(ks?.size===1?[...ks][0]:'unidentified:'+f,p);}
+    return [...groups.values()].map(ps=>{ps.sort(productRank);const p=ps[0];return {...p,sku:p.sku||ps.find(x=>norm(x.sku))?.sku||'',barcode:p.barcode||ps.find(x=>norm(x.barcode))?.barcode||'',_aliasCodes:[...new Set(ps.flatMap(x=>[norm(x.barcode),norm(x.sku),norm(x.id)]).filter(Boolean))]};});
+  }
+  function rawLiveProducts(){
+    const rows=Array.isArray(window.db?.products)?window.db.products.filter(p=>p.active!==false):[];
+    return rows.length || (productsLoaded&&productsTableAvailable) ? rows : fallbackProducts();
+  }
+  let productSearchCache=null;
   function liveProducts(){
-    const dbProducts = (window.db && Array.isArray(window.db.products)) ? window.db.products.filter(p => p.active !== false) : [];
-    return dbProducts.length ? dbProducts : fallbackProducts();
+    if(productSearchCache)return productSearchCache;
+    const rows=uniqueProducts(rawLiveProducts()),counts=new Map();
+    for(const p of rows)counts.set(norm(p.name),(counts.get(norm(p.name))||0)+1);
+    const used=new Set();
+    for(const p of rows){let v=counts.get(norm(p.name))>1?`${p.name} [${p.sku?'SKU '+p.sku:p.barcode?'Barcode '+p.barcode:p.category||'Product'}]`:p.name;if(used.has(norm(v)))v+=` [${p.id}]`;used.add(norm(v));p._searchLabel=v;}
+    productSearchCache=rows;return rows;
   }
-
   function findProductByName(name){
-    const key = norm(name);
-    if(!key) return null;
-    return liveProducts().find(p => norm(p.name) === key) || null;
+    const key=norm(name);if(!key)return null;
+    const rows=liveProducts(), labels=rows.filter(p=>norm(p._searchLabel)===key);if(labels.length===1)return labels[0];
+    const names=rows.filter(p=>norm(p.name)===key);return names.length===1?names[0]:null;
   }
-
   function findProductByCode(code){
-    const key = String(code || '').trim();
-    if(!key) return null;
-    const keyN = norm(key);
-    return liveProducts().find(p => String(p.barcode || '').trim() === key || norm(p.sku) === keyN || norm(p.id) === keyN) || null;
+    const key=norm(code);if(!key)return null;
+    const rows=liveProducts();const matches=rows.filter(p=>p._aliasCodes.includes(key));return matches.length===1?matches[0]:null;
   }
-
+  window.saUniqueProducts=uniqueProducts;
   async function fetchProducts(force=false){
     if(productsLoading) return;
     if(productsLoaded && !force) return;
@@ -6782,7 +6801,7 @@ function applyStaffMode(){
         if(!page || page.length < pageSize) break;
         if(offset >= 99000) throw new Error('Product catalogue pagination exceeded the safety limit.');
       }
-      window.db.products = rows.map(mapProductRow);
+      window.db.products = [...new Map(rows.map(mapProductRow).map(p=>[String(p.id),p])).values()];
       productsTableAvailable = true;
       productsLoaded = true;
       refreshProductDatalists();
@@ -6803,14 +6822,15 @@ function applyStaffMode(){
   }
 
   function refreshProductDatalists(){
-    const products = liveProducts().slice().sort((a,b)=>String(a.name).localeCompare(String(b.name)));
+    productSearchCache=null;
+    const products = liveProducts().slice().sort((a,b)=>String(a._searchLabel).localeCompare(String(b._searchLabel)));
     const html = products.map(p => {
       const bits = [];
       if(p.price_gbp) bits.push(pGBP(p.price_gbp));
       if(p.barcode) bits.push('barcode ' + p.barcode);
       else if(p.sku) bits.push('SKU ' + p.sku);
       if(p.category) bits.push(p.category);
-      return `<option value="${pAttr(p.name)}" label="${pAttr(bits.join(' · '))}"></option>`;
+      return `<option value="${pAttr(p._searchLabel)}" label="${pAttr(bits.join(' · '))}"></option>`;
     }).join('');
     document.querySelectorAll('#pos-product-list,#product-search-list,#unknown-product-list').forEach(dl => { dl.innerHTML = html; });
     const custList = document.getElementById('pos-customer-list');
@@ -7148,12 +7168,14 @@ function applyStaffMode(){
       return;
     }
     let p = findProductByName(name);
+    if(!p && liveProducts().some(x=>norm(x.name)===norm(name))){notify('Choose the exact product/SKU from the suggestions.',false);return;}
+    if(p && norm(p.barcode) && norm(p.barcode)!==norm(barcode)){notify('This product already has a different barcode. Check the Products page first.',false);return;}
     const payload = p ? {barcode, price_gbp:price, category:category || p.category || '', updated_at:new Date().toISOString()} : {id:pUid(), name, category, price_gbp:price, barcode, sku:'', source:'barcode_scan', active:true, updated_at:new Date().toISOString()};
     try{
       if(p){
         const r = await fetch(`${SB_URL}/rest/v1/${PRODUCT_TABLE}?id=eq.${encodeURIComponent(p.id)}`, {method:'PATCH', headers:{...H,'Prefer':'return=representation'}, body:JSON.stringify(payload)});
         if(!r.ok) throw new Error(await r.text());
-        Object.assign(p, payload);
+        const original=window.db.products.find(x=>String(x.id)===String(p.id));if(original)Object.assign(original,payload);Object.assign(p, payload);
       }else{
         const r = await fetch(`${SB_URL}/rest/v1/${PRODUCT_TABLE}`, {method:'POST', headers:H, body:JSON.stringify(payload)});
         if(!r.ok) throw new Error(await r.text());
@@ -7207,29 +7229,30 @@ function applyStaffMode(){
     openUnknownBarcodeModal(clean);
   };
 
-  const previousProductSelect = window.posProductSelected || (typeof posProductSelected !== 'undefined' ? posProductSelected : null);
   window.posProductSelected = posProductSelected = function(input, exactOnly=true){
-    const p = findProductByName(input?.value || '');
+    if(!input)return;
+    const row=input.closest('.pos-item-row'),priceEl=row?.querySelector('.pos-item-sold'),barcodeEl=row?.querySelector('.pos-item-barcode'),productIdEl=row?.querySelector('.pos-item-product-id'),skuEl=row?.querySelector('.pos-item-sku');
+    const name=input.value||'', prior=productIdEl?.value;
+    const current=prior&&liveProducts().find(p=>p._aliasCodes.includes(norm(prior)));
+    if(current && norm(current.name)===norm(name))return;
+    const p=findProductByName(name);
     if(p){
-      const row = input.closest('.pos-item-row');
-      const priceEl = row?.querySelector('.pos-item-sold');
-      const barcodeEl = row?.querySelector('.pos-item-barcode');
-      const productIdEl = row?.querySelector('.pos-item-product-id');
-      const skuEl = row?.querySelector('.pos-item-sku');
-      if(priceEl && !priceEl.value && p.price_gbp) priceEl.value = pNum(p.price_gbp).toFixed(2);
-      if(barcodeEl) barcodeEl.value = p.barcode || '';
-      if(productIdEl) productIdEl.value = p.id || '';
-      if(skuEl) skuEl.value = p.sku || '';
-      if(typeof updatePOSTotals === 'function') updatePOSTotals();
-      return;
+      input.value=p.name;
+      if(priceEl&&(!priceEl.value || (prior && priceEl.dataset.saAutoPrice===priceEl.value)) && p.price_gbp){
+        const cur=document.getElementById('pos-sale-currency')?.value||'GBP',rate=Number(document.getElementById('pos-fx-rate')?.value)||0;
+        // Never auto-fill a GBP price as EUR when FX is missing.
+        if(cur!=='EUR'||rate>0){priceEl.value=(pNum(p.price_gbp)*(cur==='EUR'?rate:1)).toFixed(2);priceEl.dataset.saAutoPrice=priceEl.value;}
+      }
+      if(barcodeEl)barcodeEl.value=p.barcode||'';if(productIdEl)productIdEl.value=p.id||'';if(skuEl)skuEl.value=p.sku||'';
+      if(typeof updatePOSTotals==='function')updatePOSTotals();return;
     }
-    if(previousProductSelect) return previousProductSelect.apply(this, arguments);
+    if(prior){if(priceEl&&priceEl.dataset.saAutoPrice===priceEl.value){priceEl.value='';delete priceEl.dataset.saAutoPrice;}if(barcodeEl)barcodeEl.value='';if(productIdEl)productIdEl.value='';if(skuEl)skuEl.value='';if(typeof updatePOSTotals==='function')updatePOSTotals();}
   };
 
   window.addPOSItemRow = addPOSItemRow = function(name='', sold='', cost='', barcode='', productId=''){
     const wrap = document.getElementById('pos-items');
     if(!wrap) return;
-    const product = findProductByName(name) || null;
+    const product = (productId && liveProducts().find(p=>p._aliasCodes.includes(norm(productId)))) || findProductByName(name) || null;
     const id = 'positem' + pUid();
     const d = document.createElement('div');
     d.id = id;
@@ -7522,9 +7545,14 @@ function applyStaffMode(){
       if(!window.db) window.db={};
       if(!Array.isArray(window.db.products)) window.db.products=[];
 
-      const byName = new Map((window.db.products||[]).map(p=>[normFix(p.name),p]));
-      const byBarcode = new Map((window.db.products||[]).filter(p=>p.barcode).map(p=>[String(p.barcode).trim(),p]));
-      const bySku = new Map((window.db.products||[]).filter(p=>p.sku).map(p=>[normFix(p.sku),p]));
+      const known = new Map((window.saUniqueProducts?window.saUniqueProducts(window.db.products||[]):window.db.products||[]).map(p=>[String(p.id),p]));
+      function matchImport(name,sku,barcode,category,price){
+        const rows=[...known.values()], k=normFix(sku), b=normFix(barcode);
+        if(k){const hits=rows.filter(p=>normFix(p.sku)===k);if(hits.length===1)return hits[0];if(hits.length>1)throw new Error('Ambiguous SKU: '+sku);}
+        if(b){const hits=rows.filter(p=>normFix(p.barcode)===b);if(hits.length===1&&(!k||!normFix(hits[0].sku)||normFix(hits[0].sku)===k))return hits[0];if(hits.length)throw new Error('Barcode/SKU conflict for '+name+' ('+barcode+')');}
+        const names=rows.filter(p=>normFix(p.name)===normFix(name)&&normFix(p.category)===normFix(category)&&(!k||!normFix(p.sku))&&(!b||!normFix(p.barcode))&&((k||b)||nfix(p.price_gbp).toFixed(2)===nfix(price).toFixed(2)));
+        return names.length===1?names[0]:null;
+      }
       const importedById = new Map();
       let usableRows = 0;
       let duplicateRows = 0;
@@ -7541,14 +7569,15 @@ function applyStaffMode(){
         const sku = firstValFix(row,[ixSKU]);
         const category = firstValFix(row,[ixCat]);
 
-        const existing = (barcode && byBarcode.get(barcode)) || (sku && bySku.get(normFix(sku))) || byName.get(normFix(name));
+        const existing=matchImport(name,sku,barcode,category,price);
+        if(existing&&barcode&&existing.barcode&&normFix(barcode)!==normFix(existing.barcode))throw new Error('Conflicting barcodes for '+name+' / '+sku+'; review Products before importing.');
         const payload = {
           id: existing ? existing.id : uidFix(),
           name,
           category,
           price_gbp: price,
-          barcode: barcode || null,
-          sku: sku || '',
+          barcode: barcode || existing?.barcode || null,
+          sku: sku || existing?.sku || '',
           source: 'csv',
           active: true,
           updated_at: new Date().toISOString()
@@ -7558,9 +7587,7 @@ function applyStaffMode(){
         importedById.set(String(payload.id), payload); // Keep latest version of duplicate product in same CSV.
 
         const mapped = mapFix(payload);
-        byName.set(normFix(name), mapped);
-        if(barcode) byBarcode.set(barcode, mapped);
-        if(sku) bySku.set(normFix(sku), mapped);
+        known.set(String(mapped.id),mapped);
       }
 
       const imported = Array.from(importedById.values());
@@ -11955,17 +11982,7 @@ function applyStaffMode(){
     };
     try{addPOSItemRow=window.addPOSItemRow;}catch(e){}
   }
-  const basePosProduct=window.posProductSelected||((typeof posProductSelected==='function')?posProductSelected:null);
-  window.posProductSelected=function(input,exactOnly=true){
-    const value=String(input?.value||'').trim().toLowerCase();if(!value)return;
-    const product=(typeof POS_PRODUCT_SUGGESTIONS!=='undefined'?POS_PRODUCT_SUGGESTIONS:[]).find(p=>String(p.title||'').trim().toLowerCase()===value);
-    if(product){
-      const row=input.closest('.pos-item-row'),price=row?.querySelector('.pos-item-sold'),sc=document.getElementById('pos-sale-currency')?.value||'GBP',rate=N(document.getElementById('pos-fx-rate')?.value);
-      if(price&&!price.value&&product.price){const baseGBP=N(product.price);price.value=(sc==='EUR'&&rate>0?baseGBP*rate:baseGBP).toFixed(2);}
-      updatePOSTotals();
-    }else if(basePosProduct){try{return basePosProduct.apply(this,arguments);}catch(e){}}
-  };
-  try{posProductSelected=window.posProductSelected;}catch(e){}
+  // Product selection is handled by the live catalogue selector, including currency conversion.
 
   window.updatePOSTotals=function(){
     ensurePOSCurrencyUI();
