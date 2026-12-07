@@ -559,6 +559,10 @@ body:not(.auth-locked) #login-screen{display:none !important;}
 /* ===== END LOGIN GATE ===== */
 
 </style>
+<style id="rapid-barcode-styles">
+#rb-modal .rb-modal{width:min(920px,96vw);max-width:96vw}#rb-modal .rb-body{max-height:78vh;overflow:auto}.rb-fields{display:grid;grid-template-columns:1fr 1fr;gap:16px}.rb-fields label{display:block;font-weight:700;margin-bottom:6px}.rb-fields input{width:100%;min-width:0;min-height:44px;font-size:16px}.rb-status{margin:14px 0 8px;padding:12px;border:1px solid #cbdce5;border-radius:8px;background:#f1f7fa;color:#16465a;font-weight:600;overflow-wrap:anywhere}.rb-status[data-kind=success]{background:#e8f7ed;border-color:#b7e1c5;color:#166534}.rb-status[data-kind=warn]{background:#fff8e8;border-color:#f1d8a4;color:#854d0e}.rb-status[data-kind=error]{background:#fff0f0;border-color:#fecaca;color:#991b1b}.rb-controls,.rb-history-heading{display:flex;align-items:center;gap:10px;flex-wrap:wrap;justify-content:space-between;margin:10px 0}.rb-sound{display:flex;align-items:center;gap:6px;font-size:12px}.rb-sound input{width:auto}.rb-results{max-height:35vh;overflow:auto;min-height:65px}.rb-result{display:flex;align-items:center;gap:12px;text-align:left;background:#fff;color:var(--text);border:1px solid var(--border);border-radius:8px;padding:12px;width:100%;margin-bottom:6px;cursor:pointer;min-height:52px}.rb-result.rb-selected,.rb-result:hover{border-color:#0891b2;background:#edf8fc;box-shadow:inset 3px 0 #0891b2}.rb-product{flex:1;display:flex;flex-direction:column;gap:4px;min-width:0;overflow-wrap:anywhere}.rb-assign-label{font-size:12px;font-weight:700;color:#07566b}.rb-history-heading{border-top:1px solid var(--border);padding-top:12px}.rb-history{max-height:24vh;overflow:auto}.rb-history-row{display:flex;align-items:center;gap:10px;padding:8px 0;border-bottom:1px solid var(--border)}.rb-result:disabled{opacity:.55;cursor:wait}.rb-metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-bottom:14px}.rb-metrics .metric{min-width:0}.rb-filter{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.rb-filter select{width:auto}@media(max-width:700px){.rb-fields{grid-template-columns:1fr}.rb-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.rb-result{flex-wrap:wrap}.rb-result .rb-product{flex-basis:65%}.rb-assign-label{display:none}}
+
+</style>
 </head>
 <body class="auth-locked">
 
@@ -6864,6 +6868,96 @@ function applyStaffMode(){
     </div>`;
   }
 
+  /* Rapid barcode assignment: uses the same live product cache and REST endpoint. */
+  const rapid = {code:'', matches:[], selected:0, history:[], busy:false, ready:false, coverage:'all', sound:true};
+  const rb = id=>document.getElementById('rb-'+id);
+  const rbAdmin = ()=>window._session?.role==='admin' && !isStaff();
+  const rbRows = ()=>Array.isArray(window.db?.products)?window.db.products:[];
+  const rbNorm = v=>norm(v).normalize('NFKD').replace(/[\u0300-\u036f]/g,'');
+  const rbBarcode = v=>String(v??'').trim();
+  const rbLabel = p=>`${p.name}${p.sku?' · SKU '+p.sku:''}`;
+  function rapidCoverage(){
+    const rows=rbRows().filter(p=>p.active!==false), n=rows.filter(p=>rbBarcode(p.barcode)).length;
+    for(const [id,value] of [['total',rows.length],['linked',n],['missing',rows.length-n],['coverage',rows.length?(100*n/rows.length).toFixed(1)+'%':'—']]){if(rb(id))rb(id).textContent=productsTableAvailable?String(value):'—';}
+    if(rb('filter'))rb('filter').value=rapid.coverage;
+  }
+  function rbStatus(message,kind='info'){const el=rb('status');if(el){el.textContent=message;el.dataset.kind=kind;}}
+  function rbSound(ok){if(!rapid.sound)return;try{const C=window.AudioContext||window.webkitAudioContext;if(!C)return;const ctx=rapid.audio||(rapid.audio=new C());if(ctx.state==='suspended')ctx.resume().catch(()=>{});const o=ctx.createOscillator(),g=ctx.createGain();o.type='sine';o.frequency.value=ok?880:220;g.gain.setValueAtTime(.045,ctx.currentTime);g.gain.exponentialRampToValueAtTime(.001,ctx.currentTime+.15);o.connect(g);g.connect(ctx.destination);o.start();o.stop(ctx.currentTime+.16);}catch(_){}}
+  function rbBusy(value){rapid.busy=value;for(const id of ['scan','search','capture','next','close'])if(rb(id))rb(id).disabled=value||(!rapid.ready&&id!=='close');rb('modal')?.querySelectorAll('[data-rb-assign],[data-rb-undo]').forEach(b=>b.disabled=value);}
+  function rbHistory(){const target=rb('history');if(!target)return;rb('count').textContent=rapid.history.filter(h=>!h.undone).length+' assigned this session';target.innerHTML=rapid.history.length?rapid.history.map((h,i)=>`<div class="rb-history-row"><span class="badge ${h.undone?'b-grey':'b-green'}">${h.undone?'Undone':'Saved'}</span><div style="flex:1;min-width:0"><strong>${pSafe(h.name)}</strong><div class="text-xs text-muted">${pSafe(h.code)} · ${pSafe(new Date(h.at).toLocaleTimeString('en-GB',{timeZone:'Europe/Gibraltar',hour:'2-digit',minute:'2-digit',second:'2-digit'}))}${h.before?' · replaced '+pSafe(h.before):''}</div></div>${!h.undone?`<button type="button" class="btn btn-sec btn-xs" data-rb-undo="${i}">Undo</button>`:''}</div>`).join(''):'<p class="text-sm text-muted">No barcodes assigned in this session.</p>';}
+  function rbClear(message='Ready — scan the next barcode.',kind='info'){
+    rapid.code='';rapid.matches=[];rapid.selected=0;rb('scan').value='';rb('search').value='';rb('search').disabled=true;rb('results').innerHTML='<p class="text-sm text-muted">Scan a barcode to start.</p>';rbStatus(message,kind);if(rapid.ready){rb('scan').focus();} }
+  function rbSearch(){
+    if(!rapid.code||rapid.busy)return;
+    const tokens=rbNorm(rb('search').value).split(/\s+/).filter(Boolean);
+    if(!tokens.length){rapid.matches=[];rb('results').innerHTML='<p class="text-sm text-muted">Type a product name, size, SKU or category.</p>';return;}
+    const q=tokens.join(' ');const rows=rbRows().filter(p=>p.active!==false&&tokens.every(t=>rbNorm([p.name,p.category,p.sku,p.barcode].join(' ')).includes(t)));
+    rows.sort((a,b)=>Number(!!rbBarcode(a.barcode))-Number(!!rbBarcode(b.barcode))||Number(!rbNorm(a.name).includes(q))-Number(!rbNorm(b.name).includes(q))||String(a.name).localeCompare(String(b.name))||String(a.sku).localeCompare(String(b.sku)));
+    rapid.matches=rows.slice(0,40);rapid.selected=0;
+    rb('results').innerHTML=rapid.matches.length?rapid.matches.map((p,i)=>`<button type="button" class="rb-result" data-rb-assign="${i}"><span class="rb-product"><strong>${pSafe(p.name)}</strong><span class="text-xs text-muted">${pSafe([p.sku?'SKU '+p.sku:'',p.category,pGBP(p.price_gbp)].filter(Boolean).join(' · '))}</span></span><span class="badge ${rbBarcode(p.barcode)?'b-amber':'b-grey'}">${rbBarcode(p.barcode)?'Linked: '+pSafe(p.barcode):'No barcode'}</span><span class="rb-assign-label">Assign ↵</span></button>`).join('')+(rows.length>40?`<p class="text-xs text-muted">Showing 40 of ${rows.length} matches. Add a size or SKU to narrow results.</p>`:''):'<p class="text-sm text-muted">No active products match. Try a shorter name or size.</p>';
+    rbHighlight(false);
+  }
+  function rbHighlight(scroll){const list=rb('results').querySelectorAll('[data-rb-assign]');list.forEach((b,i)=>{b.classList.toggle('rb-selected',i===rapid.selected);b.setAttribute('aria-current',i===rapid.selected?'true':'false');});if(scroll)list[rapid.selected]?.scrollIntoView({block:'nearest'});}
+  function rbCapture(){
+    if(!rbAdmin()||rapid.busy||!rapid.ready)return;
+    const code=rbBarcode(rb('scan').value);
+    if(!code||code.length>128||/[\x00-\x1f\x7f]/.test(code)){rbStatus('Scan or enter a valid barcode (up to 128 characters).','error');rbSound(false);return;}
+    const owners=rbRows().filter(p=>rbNorm(p.barcode)===rbNorm(code));
+    if(owners.length){rbClear(owners.length===1?'Already assigned: '+rbLabel(owners[0])+(owners[0].active===false?' (inactive)':'')+' · '+code+'. Scan the next item.':'Conflict: barcode belongs to multiple products. Review in Products.','warn');rbSound(false);return;}
+    rapid.code=code;rb('scan').value=code;rb('search').disabled=false;rb('search').value='';rbStatus('Captured '+code+' — find the correct product and size.','success');rbSearch();rb('search').focus();
+  }
+  async function rbRead(id){const rows=await sbGet(PRODUCT_TABLE,'select=*&id=eq.'+encodeURIComponent(id)+'&limit=2');if(!Array.isArray(rows)||rows.length!==1)throw new Error('Product no longer exists or is unavailable. Refresh the catalogue.');return rows[0];}
+  async function rbWrite(raw,value){
+    if(!rbAdmin())throw new Error('Admin access only.');
+    const filter=raw.barcode==null?'is.null':'eq.'+encodeURIComponent(String(raw.barcode));
+    // Compare-and-set: never replace a barcode changed by another browser since reading.
+    const url=`${SB_URL}/rest/v1/${PRODUCT_TABLE}?id=eq.${encodeURIComponent(raw.id)}&barcode=${filter}`;
+    const res=await fetch(url,{method:'PATCH',headers:{...H,Prefer:'return=representation'},body:JSON.stringify({barcode:value||null,updated_at:new Date().toISOString()})});
+    if(!res.ok){let msg=await res.text();if(res.status===409||msg.includes('23505'))msg='Barcode already assigned to another product. Refresh and resolve the conflict.';throw new Error(msg);}
+    const rows=await res.json();if(!Array.isArray(rows)||rows.length!==1)throw new Error('Barcode was not saved. Product changed or database access was denied.');
+    const mapped=mapProductRow(rows[0]);const ix=rbRows().findIndex(p=>String(p.id)===String(mapped.id));if(ix>=0)window.db.products[ix]=mapped;else window.db.products.push(mapped);
+    refreshProductDatalists();rapidCoverage();return mapped;
+  }
+  async function rbAssign(i){
+    if(rapid.busy||!rapid.ready||!rbAdmin()||!rapid.code)return;
+    const p=rapid.matches[i],code=rapid.code;if(!p)return;
+    rbBusy(true);rbStatus('Checking product and saving barcode…');
+    let saved=false;
+    try{
+      const raw=await rbRead(p.id);if(raw.active===false)throw new Error('This product is inactive.');
+      const before=rbBarcode(raw.barcode);
+      const other=rbRows().find(x=>String(x.id)!==String(p.id)&&(rbNorm(x.barcode)===rbNorm(code)||rbNorm(x.sku)===rbNorm(code)));
+      if(other)throw new Error('Code already belongs to '+rbLabel(other)+'. Resolve it in Products first.');
+      if(rbNorm(before)===rbNorm(code)){saved=true;rbStatus('Already linked to '+raw.name+'.','success');return;}
+      if(before&&!confirm(`${raw.name} already has barcode ${before}.\nReplace it with ${code}?`)){rbStatus('Replacement cancelled. Choose another product or scan again.','warn');return;}
+      const result=await rbWrite(raw,code);rapid.history.unshift({id:result.id,name:result.name,code,before,at:new Date().toISOString(),updated:result.updated_at,undone:false});rbHistory();saved=true;rbSound(true);
+    }catch(e){rbStatus('Not saved — '+(e.message||e)+' You can retry.','error');rbSound(false);}
+    finally{rbBusy(false);if(saved)rbClear('Saved: '+p.name+' · '+code+'. Ready for next scan.','success');else{rb('search').focus();}}
+  }
+  async function rbUndo(i){
+    const h=rapid.history[i];if(!h||h.undone||rapid.busy||!rbAdmin())return;
+    if(!confirm('Undo barcode assignment for '+h.name+'?'))return;
+    rbBusy(true);try{const raw=await rbRead(h.id);if(rbBarcode(raw.barcode)!==h.code||String(raw.updated_at||'')!==String(h.updated||''))throw new Error('Product changed since assignment. Review it manually in Products.');await rbWrite(raw,h.before);h.undone=true;rbHistory();rbStatus('Undone: '+h.name,'success');rbSound(true);}catch(e){rbStatus('Undo failed — '+e.message,'error');rbSound(false);}finally{rbBusy(false);if(rapid.code){rbSearch();rb('search').focus();}else{rb('search').disabled=true;rb('scan').focus();}}
+  }
+  function rbClose(){if(rapid.busy)return;rb('modal').classList.remove('open');renderProductsPage();}
+  async function rbOpen(){
+    if(!rbAdmin()){notify('Admin access only',false);return;}if(rapid.busy)return;
+    if(!rb('modal')){
+      const m=document.createElement('div');m.id='rb-modal';m.className='modal-ov';m.setAttribute('role','dialog');m.setAttribute('aria-modal','true');m.setAttribute('aria-labelledby','rb-title');
+      m.innerHTML=`<div class="modal rb-modal"><div class="modal-head"><div><div class="modal-title" id="rb-title">Rapid Barcode Assignment</div><div class="text-xs text-muted" id="rb-count">0 assigned this session</div></div><button type="button" class="modal-close" id="rb-close" aria-label="Close">✕</button></div><div class="modal-body rb-body"><div class="rb-fields"><div><label for="rb-scan">1 · Scan barcode</label><div class="flex gap-8"><input id="rb-scan" type="text" autocomplete="off" spellcheck="false" placeholder="Scan barcode, then Enter"><button type="button" id="rb-capture" class="btn btn-primary">Capture</button></div></div><div><label for="rb-search">2 · Find product and size</label><input id="rb-search" type="search" autocomplete="off" placeholder="e.g. Prime 250" disabled></div></div><div id="rb-status" class="rb-status" role="status" aria-live="polite"></div><div class="rb-controls"><span class="text-xs text-muted">↑ / ↓ choose · Enter assign · Esc clear scan</span><label class="rb-sound"><input type="checkbox" id="rb-sound" checked> Sound</label><button type="button" id="rb-next" class="btn btn-sec btn-xs">Clear / next scan</button></div><div id="rb-results" class="rb-results"></div><div class="rb-history-heading"><strong>Session history</strong><span class="text-xs text-muted">Undo restores the previous barcode</span></div><div id="rb-history" class="rb-history"></div></div></div>`;document.body.append(m);
+      rb('close').onclick=rbClose;rb('capture').onclick=rbCapture;rb('next').onclick=()=>rbClear();rb('sound').onchange=e=>rapid.sound=e.target.checked;
+      rb('scan').addEventListener('input',()=>{rapid.code='';rapid.matches=[];rb('search').value='';rb('search').disabled=true;rb('results').innerHTML='<p class="text-sm text-muted">Press Enter to capture the barcode.</p>';});
+      rb('search').addEventListener('input',rbSearch);
+      rb('results').addEventListener('click',e=>{const b=e.target.closest('[data-rb-assign]');if(b)rbAssign(Number(b.dataset.rbAssign));});
+      rb('history').addEventListener('click',e=>{const b=e.target.closest('[data-rb-undo]');if(b)rbUndo(Number(b.dataset.rbUndo));});
+      m.addEventListener('keydown',e=>{if(e.key==='Escape'){e.preventDefault();e.stopPropagation();if(!rapid.busy)rbClear();return;}if(e.target===rb('scan')&&e.key==='Enter'){e.preventDefault();e.stopPropagation();rbCapture();}else if(e.target===rb('search')&&['ArrowDown','ArrowUp','Enter'].includes(e.key)){e.preventDefault();e.stopPropagation();if(rapid.busy||!rapid.matches.length)return;if(e.key==='Enter')rbAssign(rapid.selected);else{rapid.selected=Math.max(0,Math.min(rapid.matches.length-1,rapid.selected+(e.key==='ArrowDown'?1:-1)));rbHighlight(true);}}});
+    }
+    rapid.ready=false;rb('modal').classList.add('open');rbHistory();rbBusy(true);rbStatus('Refreshing live product catalogue…');
+    try{rapid.ready=await fetchProducts(true);if(!rapid.ready)throw new Error('Live catalogue unavailable. Close and reopen to retry.');rbBusy(false);rbClear();}catch(e){rapid.ready=false;rbStatus(e.message,'error');}finally{rbBusy(false);rb('search').disabled=true;if(rapid.ready)rb('scan').focus();}
+  }
+  window.openRapidBarcodeAssignment=rbOpen;
+  window.setRapidBarcodeCoverageFilter=function(value){rapid.coverage=['all','linked','missing'].includes(value)?value:'all';renderProductsPage();};
+
   function ensureProductsSidebar(){
     if(document.getElementById('products-sidebar-btn')) return;
     const priceBtn = [...document.querySelectorAll('.sb-btn')].find(b => String(b.getAttribute('onclick') || '').includes("'prices'"));
@@ -6887,9 +6981,16 @@ function applyStaffMode(){
         <div class="flex gap-8" style="flex-wrap:wrap">
           <button class="btn btn-sec" onclick="fetchProducts(true)">Refresh</button>
           <button class="btn btn-primary" onclick="addManualProductRow()">+ Add Product</button>
+          <button class="btn btn-primary" onclick="openRapidBarcodeAssignment()">▥ Rapid Barcode Assignment</button>
         </div>
       </div>
       <div id="products-table-warning"></div>
+      <div class="rb-metrics">
+        <div class="metric"><div class="metric-lbl">Active products</div><div class="metric-val" id="rb-total">—</div></div>
+        <div class="metric"><div class="metric-lbl">With barcode</div><div class="metric-val mv-green" id="rb-linked">—</div></div>
+        <div class="metric"><div class="metric-lbl">Missing barcode</div><div class="metric-val mv-amber" id="rb-missing">—</div></div>
+        <div class="metric"><div class="metric-lbl">Barcode coverage</div><div class="metric-val mv-blue" id="rb-coverage">—</div></div>
+      </div>
       <div class="card mb-14">
         <div class="card-head"><div class="card-title">Upload Website Product CSV</div></div>
         <div class="card-body">
@@ -6907,7 +7008,7 @@ function applyStaffMode(){
       <div class="card">
         <div class="card-head">
           <div class="card-title">Product Database</div>
-          <input type="text" id="products-search" placeholder="Search product, barcode or SKU..." oninput="renderProductsPage()" style="max-width:280px">
+          <div class="rb-filter"><select id="rb-filter" aria-label="Barcode coverage filter" onchange="setRapidBarcodeCoverageFilter(this.value)"><option value="all">All products</option><option value="linked">With barcode</option><option value="missing">Missing barcode</option></select><input type="text" id="products-search" placeholder="Search product, barcode or SKU..." oninput="renderProductsPage()" style="max-width:280px"></div>
         </div>
         <div class="tbl-wrap">
           <table>
@@ -6925,13 +7026,15 @@ function applyStaffMode(){
     if(warn) warn.innerHTML = productsTableAvailable ? '' : productsSQLBox();
     if(!body) return;
     const q = norm(document.getElementById('products-search')?.value || '');
+    rapidCoverage();
     let rows = (window.db.products || []).slice();
+    if(rapid.coverage!=='all')rows=rows.filter(p=>p.active!==false && (rapid.coverage==='linked'?!!rbBarcode(p.barcode):!rbBarcode(p.barcode)));
     if(q){
       rows = rows.filter(p => norm(p.name).includes(q) || norm(p.category).includes(q) || norm(p.barcode).includes(q) || norm(p.sku).includes(q));
     }
     rows.sort((a,b)=>String(a.name).localeCompare(String(b.name)));
     if(!rows.length){
-      body.innerHTML = `<tr><td colspan="7"><div class="empty"><div class="ei">🏷️</div><p>${productsTableAvailable?'No products yet. Upload your CSV or add one manually.':'Create the Supabase products table first.'}</p></div></td></tr>`;
+      body.innerHTML = `<tr><td colspan="7"><div class="empty"><div class="ei">🏷️</div><p>${productsTableAvailable?'No products match the current search or filter.':'Create the Supabase products table first.'}</p></div></td></tr>`;
       return;
     }
     body.innerHTML = rows.slice(0,600).map(p => `<tr data-product-id="${pAttr(p.id)}">
