@@ -4400,11 +4400,12 @@ window.addEventListener('DOMContentLoaded', function(){
 
 /* ===== STRAITS AQUATICS MULTI-WORKER STAFF HOURS / PAY PATCH 2026-08-02 =====
    Multi-worker overtime ledger using existing staff_hours.staff_name and staff_payments.staff_name fields.
-   Workers: Destiny, Mikey, Willy. Default overtime rate: £10/hr. */
+   Active workers: Destiny, Antonio, Willy. Former worker: Mikey (historical records only). Default overtime rate: £10/hr. */
 (function(){
   const STAFF_PAGE_ID = 'staff-pay';
   const DEFAULT_RATE_GBP = 10;
-  const STAFF_WORKERS = ['Destiny','Mikey','Willy'];
+  const STAFF_WORKERS = ['Destiny','Antonio','Willy'];
+  const FORMER_STAFF_WORKERS = ['Mikey'];
 
   function staffEsc(v){
     return String(v ?? '').replace(/[&<>'"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[c]));
@@ -4460,16 +4461,18 @@ window.addEventListener('DOMContentLoaded', function(){
   function normaliseStaffName(name){
     const raw = String(name || '').trim();
     if(!raw) return STAFF_WORKERS[0];
-    const found = STAFF_WORKERS.find(w => w.toLowerCase() === raw.toLowerCase());
+    const found = [...STAFF_WORKERS, ...FORMER_STAFF_WORKERS].find(w => w.toLowerCase() === raw.toLowerCase());
     return found || raw;
   }
   function staffWorkerOptions(selected){
     const sel = normaliseStaffName(selected || STAFF_WORKERS[0]);
     return STAFF_WORKERS.map(w => `<option value="${staffEsc(w)}" ${w===sel?'selected':''}>${staffEsc(w)}</option>`).join('');
   }
-  function staffFilterOptions(selected){
+  function staffFilterOptions(selected, historyRows=[]){
     const sel = selected || 'all';
-    return `<option value="all" ${sel==='all'?'selected':''}>All workers</option>` + STAFF_WORKERS.map(w => `<option value="${staffEsc(w)}" ${w===sel?'selected':''}>${staffEsc(w)}</option>`).join('');
+    const former = [...new Set(historyRows.map(r => normaliseStaffName(r.staff_name || r.worker || '')))].filter(w => w && !STAFF_WORKERS.includes(w)).sort((a,b)=>a.localeCompare(b));
+    const opts = names => names.map(w => `<option value="${staffEsc(w)}" ${w===sel?'selected':''}>${staffEsc(w)}</option>`).join('');
+    return `<option value="all" ${sel==='all'?'selected':''}>All workers</option>` + opts(STAFF_WORKERS) + (former.length ? `<optgroup label="Historical workers">${opts(former)}</optgroup>` : '');
   }
   function currentStaffFilter(){
     return document.getElementById('staff-worker-filter')?.value || 'all';
@@ -4619,11 +4622,11 @@ window.addEventListener('DOMContentLoaded', function(){
     const dateEl = document.getElementById('staff-work-date');
     const hoursEl = document.getElementById('staff-hours');
     const rateEl = document.getElementById('staff-rate');
-    const worker = normaliseStaffName(workerEl?.value || STAFF_WORKERS[0]);
+    const worker = workerEl?.value ? normaliseStaffName(workerEl.value) : '';
     const workDate = dateEl?.value || staffDateKey(new Date());
     const hours = staffNum(hoursEl?.value);
     const rate = staffNum(rateEl?.value || DEFAULT_RATE_GBP);
-    if(!worker){ if(typeof toast === 'function') toast('Choose a worker', false); return; }
+    if(!STAFF_WORKERS.includes(worker)){ if(typeof toast === 'function') toast('Choose an active worker', false); return; }
     if(!workDate){ if(typeof toast === 'function') toast('Enter the date worked', false); return; }
     if(hours <= 0){ if(typeof toast === 'function') toast('Enter the hours worked', false); return; }
     if(rate <= 0){ if(typeof toast === 'function') toast('Enter a valid hourly rate', false); return; }
@@ -4678,7 +4681,7 @@ window.addEventListener('DOMContentLoaded', function(){
     if(newRate === null) return;
     const worker = normaliseStaffName(newWorker);
     const hours = staffNum(newHours), rate = staffNum(newRate);
-    if(!worker){ alert('Worker name is required.'); return; }
+    if(!worker || (!STAFF_WORKERS.includes(worker) && worker !== normaliseStaffName(row.staff_name || row.worker || ''))){ alert('Choose an active worker or keep the original historical worker.'); return; }
     if(!/^\d{4}-\d{2}-\d{2}$/.test(String(newDate))){ alert('Use date format YYYY-MM-DD.'); return; }
     if(hours <= 0 || rate <= 0){ alert('Hours and rate must be more than zero.'); return; }
     const period = staffPeriodForDate(newDate);
@@ -4877,7 +4880,7 @@ window.addEventListener('DOMContentLoaded', function(){
       return;
     }
     el.innerHTML = `<div class="tbl-wrap"><table><thead><tr><th>Worker</th><th>Unpaid Hours</th><th>Unpaid Amount</th><th>Paid Hours</th><th>Filter</th></tr></thead><tbody>${rows.map(r => `<tr>
-      <td class="font-bold">${staffEsc(r.name)}</td>
+      <td class="font-bold">${staffEsc(r.name)}${STAFF_WORKERS.includes(r.name) ? '' : ' <span class="text-xs text-muted">(Historical)</span>'}</td>
       <td>${staffHoursFmt(r.unpaidHours)}</td>
       <td class="font-bold ${r.unpaidAmount>0?'text-red':'text-muted'}">${staffMoney(r.unpaidAmount)}</td>
       <td>${staffHoursFmt(r.paidHours)}</td>
@@ -4896,6 +4899,13 @@ window.addEventListener('DOMContentLoaded', function(){
     const period = staffCurrentPeriod();
     const hours = db.staffHours || [];
     const payments = db.staffPayments || [];
+    const filterEl = document.getElementById('staff-worker-filter');
+    const previousFilter = currentStaffFilter();
+    if(filterEl){
+      const options = staffFilterOptions(previousFilter, [...hours, ...payments]);
+      filterEl.innerHTML = options;
+      filterEl.value = Array.from(filterEl.options).some(o=>o.value===previousFilter) ? previousFilter : 'all';
+    }
     const filter = currentStaffFilter();
 
     const periodRowsAll = hours.filter(r => r.pay_period_start === period.startKey && r.pay_period_end === period.endKey);
@@ -4920,7 +4930,9 @@ window.addEventListener('DOMContentLoaded', function(){
     const rateEl = document.getElementById('staff-rate');
     if(rateEl && !rateEl.value) rateEl.value = String(DEFAULT_RATE_GBP);
     const workerEl = document.getElementById('staff-worker');
-    if(workerEl && filter !== 'all') workerEl.value = filter;
+    if(workerEl && STAFF_WORKERS.includes(filter)) workerEl.value = filter;
+    else if(workerEl && filter !== 'all') workerEl.selectedIndex = -1;
+    else if(workerEl && !STAFF_WORKERS.includes(workerEl.value)) workerEl.value = STAFF_WORKERS[0];
     updateStaffEntryPreview();
     renderWorkerSummary(periodRowsAll, filter);
 
@@ -8864,7 +8876,7 @@ function applyStaffMode(){
             <div class="fg fg-full"><label class="flex items-c gap-8" style="font-size:12px"><input type="checkbox" id="cal-all-day" onchange="calendarToggleAllDay()" style="width:16px;height:16px"> All-day / full-day event</label><div class="text-xs text-muted">Untick for timed appointments. Timed events can still span more than one day.</div></div>
             <div class="fg"><label>Client / Customer</label><input type="text" id="cal-customer" list="calendar-customer-list" placeholder="Optional"><datalist id="calendar-customer-list"></datalist></div>
             <div class="fg"><label>Supplier</label><input type="text" id="cal-supplier" list="calendar-supplier-list" placeholder="Optional"><datalist id="calendar-supplier-list"></datalist></div>
-            <div class="fg"><label>Assigned to</label><input type="text" id="cal-assigned" placeholder="Ryan / Destiny / Mikey / Willy"></div>
+            <div class="fg"><label>Assigned to</label><input type="text" id="cal-assigned" placeholder="Ryan / Destiny / Antonio / Willy"></div>
             <div class="fg"><label>Location</label><input type="text" id="cal-location" placeholder="Shop / client address / supplier"></div>
             <div class="fg"><label>Repeat</label><select id="cal-repeat"><option value="none">No repeat</option><option value="weekly">Weekly</option><option value="fortnightly">Every 2 weeks</option><option value="monthly">Monthly</option></select></div>
             <div class="fg"><label>Repeat until</label><input type="date" id="cal-repeat-until"></div>
